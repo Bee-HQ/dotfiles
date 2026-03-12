@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Global pre-push hook — sends Discord notification via OpenClaw on every git push.
+# Includes trigger reason and a human-readable description of what was pushed.
+#
+# Trigger override (write before push, hook reads + clears it):
+#   echo "Request from chat" > ~/.git-hooks/.push-trigger
+#   echo "GH Issue #42"      > ~/.git-hooks/.push-trigger
+#   echo "agent-swarm"       > ~/.git-hooks/.push-trigger
+#
+# Or set env var:   GIT_PUSH_TRIGGER="manual deploy" git push
+
+readonly CHANNEL_ID="1480054390579662880"
+readonly MAX_COMMITS=5
+readonly TRIGGER_FILE="$HOME/.git-hooks/.push-trigger"
+
+# ── Remote info ($1=name, $2=url — passed by git) ─────────────────────────────
+remote_name="${1:-unknown}"
+remote_url="${2:-}"
+[[ -z "$remote_url" ]] && remote_url="(unknown)"
+
+# ── Repo name from remote URL ─────────────────────────────────────────────────
+repo_name="$(basename "$(pwd)")"
+if [[ -n "$remote_url" && "$remote_url" != "(unknown)" ]]; then
+  if [[ "$remote_url" == *:* && "$remote_url" != http* ]]; then
+    repo_name="${remote_url##*:}"       # git@github.com:Bee-HQ/repo.git
+  else
+    repo_name="${remote_url#*//*/}"     # https://github.com/Bee-HQ/repo.git
+  fi
+  repo_name="${repo_name%.git}"
+fi
+
+# ── Read refs from stdin + collect raw commit messages ────────────────────────
+branches=()
+raw_commits=()
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ "$remote_ref" =~ ^refs/heads/ ]] && branches+=("${remote_ref#refs/heads/}")
+
+  [[ "$local_sha" == "0000000000000000000000000000000000000000" ]] && continue
+
+  if [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do raw_commits+=("$line"); done \
+      < <(git log -"$MAX_COMMITS" --pretty=format:"%s" "$local_sha" 2>/dev/null)
+  else
+    while IFS= read -r line || [[ -n "$line" ]]; do raw_commits+=("$line"); done \
+      < <(git log --pretty=format:"%s" "$remote_sha..$local_sha" 2>/dev/null)
+  fi
+done
+
+# ── Trigger detection ─────────────────────────────────────────────────────────
+trigger=""
+
+# 1. Explicit env var
+[[ -n "${GIT_PUSH_TRIGGER:-}" ]] && trigger="$GIT_PUSH_TRIGGER"
+
+# 2. Trigger file (written by agent before push, cleared after read)
+if [[ -z "$trigger" && -f "$TRIGGER_FILE" ]]; then
+  trigger="$(cat "$TRIGGER_FILE" 2>/dev/null | tr -d '\n')"
+  rm -f "$TRIGGER_FILE"
+fi
+
+# 3. Auto-detect from commit messages
+if [[ -z "$trigger" ]]; then
+  for msg in "${raw_commits[@]}"; do
+    if [[ "$msg" =~ \#([0-9]+) ]]; then
+      trigger="GH Issue #${BASH_REMATCH[1]}"
+      break
+    fi
+  done
+fi
+
+# 4. Default
+[[ -z "$trigger" ]] && trigger="Manual"
+
+# ── Build description from commit messages ────────────────────────────────────
+# Strip conventional commit prefixes (feat:, fix:, chore:, etc.) and clean up
+
+clean_commit() {
+  local msg="$1"
+  # Strip scope e.g. "feat(auth): " or "fix: "
+  msg="$(echo "$msg" | sed 's/^[a-z]*([^)]*): //; s/^[a-z]*: //')"
+  # Capitalize first letter
+  echo "$(echo "${msg:0:1}" | tr '[:lower:]' '[:upper:]')${msg:1}"
+}
+
+commit_count="${#raw_commits[@]}"
+description=""
+
+if [[ "$commit_count" -eq 0 ]]; then
+  description="N/A"
+elif [[ "$commit_count" -eq 1 ]]; then
+  description="$(clean_commit "${raw_commits[0]}")"
+else
+  # Multiple commits: "X changes — msg1; msg2; ..."
+  shown=()
+  for msg in "${raw_commits[@]:0:$MAX_COMMITS}"; do
+    shown+=("$(clean_commit "$msg")")
+  done
+  joined="$(printf '%s; ' "${shown[@]}")"
+  joined="${joined%; }"  # trim trailing "; "
+  extra=""
+  [[ "$commit_count" -gt "$MAX_COMMITS" ]] && extra=" (+$((commit_count - MAX_COMMITS)) more)"
+  description="$commit_count changes — $joined$extra"
+fi
+
+# ── Build + send message ──────────────────────────────────────────────────────
+branch_list="${branches[*]:-N/A}"
+timestamp="$(date '+%Y-%m-%d %H:%M %Z')"
+
+message="🚀 **git push** · \`$repo_name\`
+📌 Branch: \`$branch_list\`
+🔗 Remote: $remote_name · $remote_url
+🕐 $timestamp
+⚡ Trigger: $trigger
+
+📝 Description: $description"
+
+openclaw message send --channel discord --target "$CHANNEL_ID" --message "$message" >/dev/null 2>&1 || true
+
+exit 0
